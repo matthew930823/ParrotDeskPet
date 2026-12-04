@@ -1,0 +1,24 @@
+Third-Party Open-Source Software Notices
+========================================
+
+ParrotDeskPet uses the following third-party open-source libraries.
+Binary distributions are packaged in dynamically linked directory mode (--onedir)
+so that LGPL-licensed shared libraries can be inspected or replaced in compliance
+with LGPLv3.
+
+1. PySide6 (Qt for Python)
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   - Website: https://www.qt.io/qt-for-python
+   - Source:  https://code.qt.io/cgit/pyside/pyside-setup.git/
+
+2. pynput
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   - Website: https://github.com/moses-palmer/pynput
+
+3. Pillow (PIL Fork)
+   - License: MIT-CMU License
+   - Website: https://python-pillow.org/
+
+4. NumPy
+   - License: BSD 3-Clause License
+   - Website: https://numpy.org/

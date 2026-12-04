@@ -1,0 +1,23 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# PyInstaller Build & Release Artifacts
+build/
+dist/
+release/
+*.spec
+*.log
+
+# Local Runtime Data & User Custom Skins
+data/
+custom_skins/
+skins/
+assets/skins/
+
+# Local Asset Prep & Private Personal Build Helpers
+prepare_assets.py
+build_personal_exe.bat
