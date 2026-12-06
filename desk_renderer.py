@@ -193,9 +193,9 @@ class DeskRenderer:
         return QPointF(top_x + (bot_x - top_x) * in_v, top_y + (bot_y - top_y) * in_v)
 
     def pad_point(self, u: float, v: float) -> QPointF:
-        """Bilinear interpolation inside the perspective mousepad."""
+        """Bilinear interpolation inside the perspective mousepad (180° facing viewer)."""
         in_u = 0.22 + (1.0 - u) * 0.56
-        in_v = 0.24 + v * 0.52
+        in_v = 0.24 + (1.0 - v) * 0.52
         top_x = self.pad_tl.x() + (self.pad_tr.x() - self.pad_tl.x()) * in_u
         top_y = self.pad_tl.y() + (self.pad_tr.y() - self.pad_tl.y()) * in_u
         bot_x = self.pad_bl.x() + (self.pad_br.x() - self.pad_bl.x()) * in_u
