@@ -70,7 +70,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("桌寵設定中心")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
         self.setFixedWidth(442)
-        self.setMaximumHeight(680)
+        self.setMaximumHeight(740)
 
         self.setStyleSheet("""
             QDialog {
@@ -185,8 +185,8 @@ class SettingsDialog(QDialog):
         """)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
 
         # ---- Header ----
         header = QHBoxLayout()
@@ -203,7 +203,7 @@ class SettingsDialog(QDialog):
 
         self._skin_scroll = QScrollArea()
         self._skin_scroll.setWidgetResizable(True)
-        self._skin_scroll.setFixedHeight(204)
+        self._skin_scroll.setFixedHeight(192)
         self._skin_grid_host = QWidget()
         self._skin_grid_host.setStyleSheet("background: transparent;")
         self._skin_grid = QGridLayout(self._skin_grid_host)
@@ -280,6 +280,35 @@ class SettingsDialog(QDialog):
 
         root.addWidget(tog_box)
 
+        # ---- 3.5 Game Input Compatibility Box ----
+        game_box = QFrame()
+        game_box.setObjectName("CardBox")
+        gm_lay = QHBoxLayout(game_box)
+        gm_lay.setContentsMargins(12, 8, 12, 8)
+        gm_lay.setSpacing(8)
+
+        if self.pet.is_admin:
+            admin_lbl = QLabel("✓ 管理員遊戲模式已啟用（Raw Input＋手把＋高權限遊戲）")
+            admin_lbl.setStyleSheet("color: #7BE495; font-weight: bold; font-size: 8.6pt;")
+            gm_lay.addWidget(admin_lbl)
+        else:
+            admin_lbl = QLabel("高權限遊戲無反應？（已支援 Raw Input＋手把）")
+            admin_lbl.setStyleSheet("color: #BFD0E6; font-size: 8.5pt;")
+            gm_lay.addWidget(admin_lbl)
+            gm_lay.addStretch()
+            admin_btn = QPushButton("🛡 以管理員重啟")
+            admin_btn.setObjectName("SecondaryBtn")
+            admin_btn.setCursor(Qt.PointingHandCursor)
+            admin_btn.setToolTip(
+                "部分 PC 遊戲以系統管理員權限執行時，\n"
+                "Windows 會基於安全隔離（UIPI）阻擋一般程式讀取按鍵。\n"
+                "點擊此按鈕以管理員身分重新啟動桌寵即可解決。"
+            )
+            admin_btn.clicked.connect(self.pet.relaunch_as_admin)
+            gm_lay.addWidget(admin_btn)
+
+        root.addWidget(game_box)
+
         # ---- 4. Live Daily Stats Box ----
         stat_box = QFrame()
         stat_box.setObjectName("CardBox")
@@ -305,6 +334,12 @@ class SettingsDialog(QDialog):
         hide_btn.setCursor(Qt.PointingHandCursor)
         hide_btn.clicked.connect(self.pet._toggle_visibility)
         foot.addWidget(hide_btn)
+
+        restart_btn = QPushButton("↻ 重新啟動")
+        restart_btn.setObjectName("SecondaryBtn")
+        restart_btn.setCursor(Qt.PointingHandCursor)
+        restart_btn.clicked.connect(self.pet.restart_app)
+        foot.addWidget(restart_btn)
 
         quit_btn = QPushButton("結束桌寵")
         quit_btn.setObjectName("DangerBtn")
@@ -462,10 +497,10 @@ class SettingsDialog(QDialog):
             chk.blockSignals(False)
 
         self._highlight_active_skin()
-        self._refresh_stats()
+        self._refresh_stats(force=True)
 
-    def _refresh_stats(self) -> None:
-        if not self.isVisible():
+    def _refresh_stats(self, force: bool = False) -> None:
+        if not force and not self.isVisible():
             return
         self._stats_lbl.setText(f"今日：{self.pet.stats.keys:,} 鍵  ·  {self.pet.stats.clicks:,} 次點擊")
 

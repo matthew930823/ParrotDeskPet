@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 )
 
 from config import CUSTOM_SKINS_DIR, EXTERNAL_SKINS_DIR, SKINS_DIR
-from desk_renderer import DeskTheme
+from desk_renderer import DeskTheme, draw_pixel_heart
 
 
 @dataclass
@@ -44,6 +44,13 @@ class PetAnimState:
     left_hand_press: float = 0.0    # [0..1]
     right_on_mouse: bool = True
     desk_y: float = 248.0
+    # Live2D 2nd-order spring physics channels (driven smoothly at 60 FPS in pet_window)
+    hair_sway_x: float = 0.0        # [-1.5..1.5] front bangs pendulum horizontal lag
+    hair_sway_y: float = 0.0        # [-1.5..1.5] front bangs vertical bounce lag
+    back_hair_sway: float = 0.0     # [-1.5..1.5] slower back-hair inertia sway
+    ahoge_rot: float = 0.0          # degrees — bouncy top cowlick / crown accessory spring
+    cape_sway: float = 0.0          # [-1.5..1.5] flowing cape / cloak cloth inertia
+    eye_bounce: float = 0.0         # [-1..1] subtle Live2D eye-open glossy micro-bounce
 
     def __post_init__(self) -> None:
         if self.right_hand_pos is None:
@@ -681,22 +688,69 @@ class SpriteChibiSkin(BaseSkin):
         self.socket_left = self._load_qimage(skin_dir / "socket_left.png")
         self.socket_right = self._load_qimage(skin_dir / "socket_right.png")
 
+        # Optional Live2D multi-layer pack (Z-depth parallax + spring physics!)
+        self.l2d_cfg: dict = self.meta.get("live2d", {})
+        l2d_dir = skin_dir / self.l2d_cfg.get("dir", "live2d")
+        self.l2d_back_hair = self._load_qimage(l2d_dir / "back_hair.png")
+        self.l2d_long_back_hair = self._load_qimage(l2d_dir / "long_back_hair.png")
+        self.l2d_face_skin = self._load_qimage(l2d_dir / "face_skin.png")
+        self.l2d_sclera_bg = self._load_qimage(l2d_dir / "face_sclera_bg.png")
+        self.l2d_lashes_fg = self._load_qimage(l2d_dir / "face_lashes_fg.png")
+        self.l2d_feat_sclera = self._load_qimage(l2d_dir / "face_features_sclera.png")
+        self.l2d_feat_half = self._load_qimage(l2d_dir / "face_features_half.png")
+        self.l2d_feat_closed = self._load_qimage(l2d_dir / "face_features_closed.png")
+        self.l2d_feat_happy = self._load_qimage(l2d_dir / "face_features_happy.png")
+        self.l2d_front_hair = self._load_qimage(l2d_dir / "front_hair.png")
+        self.l2d_hair_shadow = self._load_qimage(l2d_dir / "front_hair_shadow.png")
+        self.l2d_brows_fg = self._load_qimage(l2d_dir / "face_brows_fg.png")
+        self.l2d_brows_happy = self._load_qimage(l2d_dir / "face_brows_happy.png")
+        self.l2d_brows_closed = self._load_qimage(l2d_dir / "face_brows_closed.png")
+        self.l2d_lashes_over = self._load_qimage(l2d_dir / "face_lashes_over.png")
+        self.l2d_lashes_over_happy = self._load_qimage(l2d_dir / "face_lashes_over_happy.png")
+        self.l2d_ahoge = self._load_qimage(l2d_dir / "ahoge.png")
+        self.l2d_cape_back = self._load_qimage(l2d_dir / "cape_back.png")
+        self.l2d_body_core = self._load_qimage(l2d_dir / "body_core.png")
+
+        self.has_live2d = all(
+            im is not None and not im.isNull()
+            for im in (self.l2d_face_skin, self.l2d_feat_sclera, self.l2d_front_hair)
+        )
+        # Only use pre-blurred soft shadow image (never an unblurred sharp double-contour copy!)
+        self._l2d_hair_shadow: Optional[QImage] = (
+            self.l2d_hair_shadow
+            if self.has_live2d and self.l2d_hair_shadow is not None and not self.l2d_hair_shadow.isNull()
+            else None
+        )
+
         self.has_live_eyes = all(
             im is not None and not im.isNull()
             for im in (self.sclera_img, self.iris_left, self.iris_right, self.socket_left, self.socket_right)
         ) and bool(self.meta.get("eyes"))
 
-        # Reusable offscreen buffer for crisp real-time eye compositing (zero allocations per frame!)
-        if self.has_live_eyes:
-            self._head_buf = QImage(self.sclera_img.size(), QImage.Format_ARGB32_Premultiplied)
-            self._eye_buf = QImage(self.sclera_img.size(), QImage.Format_ARGB32_Premultiplied)
-            self._sock_l_alpha = self._alpha_mask_image(self.socket_left)
-            self._sock_r_alpha = self._alpha_mask_image(self.socket_right)
+        # Reusable offscreen buffer for crisp real-time eye / Live2D face compositing (zero per-frame allocs!)
+        if self.has_live_eyes or self.has_live2d:
+            ref_im = self.l2d_face_skin if self.has_live2d else self.sclera_img
+            self._head_buf = QImage(ref_im.size(), QImage.Format_ARGB32_Premultiplied)
+            self._eye_buf = QImage(ref_im.size(), QImage.Format_ARGB32_Premultiplied)
+            self._sock_l_alpha = self._alpha_mask_image(self.socket_left) if self.socket_left is not None else None
+            self._sock_r_alpha = self._alpha_mask_image(self.socket_right) if self.socket_right is not None else None
         else:
             self._head_buf = None
             self._eye_buf = None
             self._sock_l_alpha = None
             self._sock_r_alpha = None
+
+    @staticmethod
+    def _make_tinted_shadow(src: QImage, tint: QColor) -> QImage:
+        """Create a soft tinted alpha silhouette for dynamic Live2D hair cast-shadow on forehead."""
+        out = QImage(src.size(), QImage.Format_ARGB32_Premultiplied)
+        out.fill(Qt.transparent)
+        sp = QPainter(out)
+        sp.drawImage(0, 0, src)
+        sp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        sp.fillRect(out.rect(), tint)
+        sp.end()
+        return out
 
     @staticmethod
     def _load_qimage(path: Path) -> Optional[QImage]:
@@ -754,12 +808,389 @@ class SpriteChibiSkin(BaseSkin):
         p.drawImage(QRectF(cx - bw * 0.5, top_y, bw, bh), img)
         p.restore()
 
+    def _draw_cape_back(self, p: QPainter, state: PetAnimState) -> None:
+        if self.l2d_cape_back is None or self.l2d_cape_back.isNull():
+            return
+        p.save()
+        p.setClipRect(QRectF(0.0, 0.0, 520.0, state.desk_y + 1.5))
+
+        bs = float(self.rig["body_scale"])
+        bw = self.l2d_cape_back.width() * bs
+        bh = self.l2d_cape_back.height() * bs
+        cx = float(self.rig["body_cx"])
+        top_y = float(self.rig["body_top_y"])
+        cp_x, cp_y = self.l2d_cfg.get("cape_pivot", [self.l2d_cape_back.width() * 0.5, 165.0])
+        piv_x = (cx - bw * 0.5) + cp_x * bs
+        piv_y = top_y + cp_y * bs
+
+        # Live2D cloth counter-parallax & gentle breeze wave anchored at shoulder line!
+        breath_dy = state.breath * 1.6 - state.typing_bounce * 1.8
+        cape_dx = -state.gaze_x * 4.6 + state.cape_sway * 5.2
+        cape_shear = state.cape_sway * 0.042 + math.sin(state.time * 2.0) * 0.014
+        cape_rot = state.gaze_x * 1.1 + state.cape_sway * 2.4
+        scale_y = 1.0 + state.breath * 0.018 + math.sin(state.time * 2.5) * 0.012
+
+        p.translate(piv_x + cape_dx, piv_y + breath_dy)
+        p.rotate(cape_rot)
+        ct = QTransform()
+        ct.scale(1.0 + abs(state.cape_sway) * 0.018, scale_y)
+        ct.shear(cape_shear, 0.0)
+        p.setTransform(ct, True)
+        p.translate(-piv_x, -piv_y)
+
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(QRectF(cx - bw * 0.5, top_y, bw, bh), self.l2d_cape_back)
+        p.restore()
+
+    def _draw_long_back_hair(self, p: QPainter, state: PetAnimState) -> None:
+        """
+        Draw full-length back hair / long flowing twintails BEHIND body, arms, desk edge & UI
+        while staying 100% locked to the head's 2.5D transform + back_hair_sway!
+        """
+        if self.l2d_long_back_hair is None or self.l2d_long_back_hair.isNull():
+            return
+        ref = self.l2d_face_skin if self.l2d_face_skin is not None else self.l2d_long_back_hair
+        hs = float(self.rig["head_scale"])
+        px_norm, py_norm = self.rig["head_pivot_norm"]
+        nx, ny = self.rig["neck_attach"]
+        base_tilt = float(self.rig.get("base_tilt_deg", 0.0))
+        p_str = float(self.l2d_cfg.get("parallax", 1.0))
+
+        breath_dy = state.breath * 2.2 - state.typing_bounce * 3.0
+        p.save()
+        # Clip cleanly right behind the desk horizon bar so long flowing twintails never poke below the desk!
+        p.setClipRect(QRectF(0.0, 0.0, 520.0, state.desk_y - 1.0))
+
+        p.translate(nx + state.head_dx, ny + state.head_dy + breath_dy)
+        p.rotate(base_tilt + state.head_rot)
+        yaw_squash_x = 1.0 - abs(state.gaze_x) * 0.048
+        pitch_squash_y = 1.0 - abs(state.gaze_y) * 0.030
+        shear_x = state.gaze_x * state.gaze_y * 0.036
+        t25 = QTransform()
+        t25.scale(yaw_squash_x, pitch_squash_y)
+        t25.shear(shear_x, -state.gaze_x * 0.026)
+        p.setTransform(t25, True)
+
+        # Enter the EXACT same source head pixel space (with optional top-left offset for wider/taller long hair!)
+        p.scale(hs, hs)
+        p.translate(-ref.width() * px_norm, -ref.height() * py_norm)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        bh_px, bh_py = self.l2d_cfg.get("back_hair_pivot", [ref.width() * 0.5, ref.height() * 0.45])
+        bh_scale = float(self.l2d_cfg.get("back_hair_sway_scale", 1.0))
+        back_dx = (-state.gaze_x * 2.8 + state.back_hair_sway * 2.4) * p_str * bh_scale
+        back_dy = (-state.gaze_y * 1.8 + state.hair_sway_y * 1.2) * p_str * bh_scale
+        back_rot = state.back_hair_sway * 1.15 * bh_scale
+
+        p.translate(bh_px + back_dx, bh_py + back_dy)
+        p.rotate(back_rot)
+        # Gentle breeze cloth-like bottom sway shear on long flowing hair!
+        sw_t = QTransform()
+        sw_t.shear(state.back_hair_sway * 0.022 + math.sin(state.time * 2.1) * 0.010, 0.0)
+        p.setTransform(sw_t, True)
+        p.translate(-bh_px, -bh_py)
+
+        ox, oy = self.l2d_cfg.get("long_back_hair_offset", [0.0, 0.0])
+        p.drawImage(QPointF(float(ox), float(oy)), self.l2d_long_back_hair)
+        p.restore()
+
     def draw_back_and_body(self, p: QPainter, state: PetAnimState) -> None:
-        self._draw_body_image(p, state, self.body_img)
+        if self.l2d_long_back_hair is not None:
+            self._draw_long_back_hair(p, state)
+        if self.l2d_cape_back is not None and self.l2d_body_core is not None:
+            self._draw_cape_back(p, state)
+            self._draw_body_image(p, state, self.l2d_body_core)
+        elif self.l2d_body_core is not None:
+            self._draw_body_image(p, state, self.l2d_body_core)
+        else:
+            self._draw_body_image(p, state, self.body_img)
 
     def draw_body_overlay(self, p: QPainter, state: PetAnimState) -> None:
         # Draws upper shoulder armor / collar overlay cleanly ON TOP of arm shoulder roots!
         self._draw_body_image(p, state, self.body_overlay_img)
+
+    def _compose_live2d_face_surface(
+        self,
+        state: PetAnimState,
+        fdx: float,
+        fdy: float,
+        front_dx: float,
+        front_dy: float,
+    ) -> QImage:
+        """
+        Composite curved-surface 2.5D facial features (brows + live tracking eyes + happy/sleep
+        expressions + dynamic moving bangs cast-shadow) clipped cleanly inside face_skin!
+        """
+        buf = self._head_buf
+        buf.fill(Qt.transparent)
+        bp = QPainter(buf)
+        bp.setRenderHint(QPainter.Antialiasing, True)
+        bp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        eyes_meta = self.meta.get("eyes", {})
+        lid_t = max(state.blink, 1.0 if state.is_sleepy else 0.0)
+        is_happy = (not state.is_sleepy) and (lid_t < 0.24) and (state.typing_energy > 0.45) and (self.l2d_feat_happy is not None)
+
+        if lid_t >= 0.68 and self.l2d_feat_closed is not None:
+            bp.drawImage(QPointF(fdx, fdy), self.l2d_feat_closed)
+        elif lid_t >= 0.24 and self.l2d_feat_half is not None:
+            bp.drawImage(QPointF(fdx, fdy), self.l2d_feat_half)
+        elif is_happy:
+            # Cute upward joyful bounce on rapid typing — supports full happy OR live single-eye Wink!
+            h_dy = fdy - state.typing_bounce * 3.5
+            happy_mode = self.l2d_cfg.get("happy_mode", "full")
+            if happy_mode in ("wink_left", "wink_right") and self.has_live_eyes and eyes_meta:
+                # Keep the non-winking eye live (sclera + cursor-tracking iris) underneath the Wink overlay!
+                open_side = "right" if happy_mode == "wink_left" else "left"
+                iris_img = self.iris_right if open_side == "right" else self.iris_left
+                sock_mask = self._sock_r_alpha if open_side == "right" else self._sock_l_alpha
+                if open_side in eyes_meta and iris_img is not None and sock_mask is not None:
+                    # Fill open eye's white sclera (with soft upper-lid shade if available) inside its socket
+                    if self.l2d_sclera_bg is not None:
+                        self._eye_buf.fill(Qt.transparent)
+                        ep = QPainter(self._eye_buf)
+                        ep.drawImage(QPointF(fdx, h_dy), self.l2d_sclera_bg)
+                    else:
+                        self._eye_buf.fill(Qt.white)
+                        ep = QPainter(self._eye_buf)
+                    ep.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                    ep.drawImage(QPointF(fdx, h_dy), sock_mask)
+                    ep.end()
+                    bp.drawImage(0, 0, self._eye_buf)
+
+                    em = eyes_meta[open_side]
+                    rx, ry, _rw, _rh = em["iris_rect"]
+                    idx = state.gaze_x * float(em["max_dx"])
+                    idy = state.gaze_y * float(em["max_dy"])
+                    self._eye_buf.fill(Qt.transparent)
+                    ep = QPainter(self._eye_buf)
+                    ep.setRenderHint(QPainter.Antialiasing, True)
+                    ep.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    ep.drawImage(QPointF(rx + fdx + idx, ry + h_dy + idy), iris_img)
+                    ep.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                    ep.drawImage(QPointF(fdx, h_dy), sock_mask)
+                    ep.end()
+                    bp.drawImage(0, 0, self._eye_buf)
+            bp.drawImage(QPointF(fdx, h_dy), self.l2d_feat_happy)
+        else:
+            # Open eyes with TRUE Live2D 3-layer stack:
+            # 1) Pure white sclera_bg  ->  2) Live moving irises  ->  3) Razor-sharp lashes_fg ON TOP!
+            if "left" in eyes_meta and "iris_center" in eyes_meta["left"]:
+                eye_cy = float(eyes_meta["left"]["iris_center"][1]) + fdy
+            else:
+                eye_cy = 324.0 + fdy
+            eye_sy = 1.0 + state.eye_bounce * 0.055
+            bp.save()
+            bp.translate(0.0, eye_cy)
+            bp.scale(1.0, eye_sy)
+            bp.translate(0.0, -eye_cy)
+            has_split_eye = (self.l2d_sclera_bg is not None and self.l2d_lashes_fg is not None)
+            bp.drawImage(QPointF(fdx, fdy), self.l2d_sclera_bg if has_split_eye else self.l2d_feat_sclera)
+
+            if self.has_live_eyes and eyes_meta:
+                for side, iris_img, sock_mask in (
+                    ("left", self.iris_left, self._sock_l_alpha),
+                    ("right", self.iris_right, self._sock_r_alpha),
+                ):
+                    if side not in eyes_meta or iris_img is None or sock_mask is None:
+                        continue
+                    em = eyes_meta[side]
+                    rx, ry, _rw, _rh = em["iris_rect"]
+                    idx = state.gaze_x * float(em["max_dx"])
+                    idy = state.gaze_y * float(em["max_dy"]) - state.eye_bounce * 1.4
+
+                    self._eye_buf.fill(Qt.transparent)
+                    ep = QPainter(self._eye_buf)
+                    ep.setRenderHint(QPainter.Antialiasing, True)
+                    ep.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    ep.drawImage(QPointF(rx + fdx + idx, ry + fdy + idy), iris_img)
+                    ep.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                    ep.drawImage(QPointF(fdx, fdy), sock_mask)
+                    ep.end()
+                    bp.drawImage(0, 0, self._eye_buf)
+
+            if has_split_eye:
+                # Draw razor-sharp upper/lower eyelashes, brows, nose & mouth cleanly OVER the irises!
+                bp.drawImage(QPointF(fdx, fdy), self.l2d_lashes_fg)
+            bp.restore()
+
+            # Soft blush ramp when building typing momentum before full happy smile
+            if state.typing_energy > 0.22 and eyes_meta:
+                blush_alpha = int(min(1.0, (state.typing_energy - 0.22) / 0.45) * 90)
+                bp.setPen(Qt.NoPen)
+                for side in ("left", "right"):
+                    if side not in eyes_meta:
+                        continue
+                    sx, sy, sw, sh = eyes_meta[side]["socket_rect"]
+                    bcx = sx + fdx + sw * (0.35 if side == "left" else 0.65)
+                    bcy = sy + fdy + sh + 16.0
+                    grad = QRadialGradient(QPointF(bcx, bcy), 28.0)
+                    grad.setColorAt(0.0, QColor(255, 130, 155, blush_alpha))
+                    grad.setColorAt(1.0, QColor(255, 130, 155, 0))
+                    bp.setBrush(QBrush(grad))
+                    bp.drawEllipse(QPointF(bcx, bcy), 28.0, 16.0)
+
+        # Dynamic bangs cast-shadow gliding across the forehead as front hair sways!
+        if self._l2d_hair_shadow is not None:
+            bp.drawImage(QPointF(front_dx + 4.0, front_dy + 9.0), self._l2d_hair_shadow)
+
+        # Clip features + forehead shadow strictly inside face_skin alpha so nothing spills past cheeks!
+        bp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        bp.drawImage(0, 0, self.l2d_face_skin)
+        bp.end()
+        return buf
+
+    def _draw_live2d_head(self, p: QPainter, state: PetAnimState) -> None:
+        ref = self.l2d_face_skin
+        hs = float(self.rig["head_scale"])
+        hw = ref.width() * hs
+        hh = ref.height() * hs
+        px_norm, py_norm = self.rig["head_pivot_norm"]
+        nx, ny = self.rig["neck_attach"]
+        base_tilt = float(self.rig.get("base_tilt_deg", 0.0))
+        p_str = float(self.l2d_cfg.get("parallax", 1.0))
+
+        breath_dy = state.breath * 2.2 - state.typing_bounce * 3.0
+        p.save()
+        p.translate(nx + state.head_dx, ny + state.head_dy + breath_dy)
+        p.rotate(base_tilt + state.head_rot)
+
+        # Subtle 2.5D head perspective foreshortening & shear
+        yaw_squash_x = 1.0 - abs(state.gaze_x) * 0.048
+        pitch_squash_y = 1.0 - abs(state.gaze_y) * 0.030
+        shear_x = state.gaze_x * state.gaze_y * 0.036
+        t25 = QTransform()
+        t25.scale(yaw_squash_x, pitch_squash_y)
+        t25.shear(shear_x, -state.gaze_x * 0.026)
+        p.setTransform(t25, True)
+
+        # Enter source pixel space (e.g., 512x440) anchored cleanly at head_pivot_norm!
+        p.scale(hs, hs)
+        p.translate(-ref.width() * px_norm, -ref.height() * py_norm)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        # Z-Depth Parallax Vectors (cohesive & zero temple/ear exposure even at 200% zoom!)
+        back_dx = (-state.gaze_x * 2.8 + state.back_hair_sway * 2.0) * p_str
+        back_dy = (-state.gaze_y * 1.8 + state.hair_sway_y * 1.2) * p_str
+        back_rot = state.back_hair_sway * 1.0
+
+        face_dx = (state.gaze_x * 9.0) * p_str
+        face_dy = (state.gaze_y * 6.0) * p_str
+
+        front_dx = (state.gaze_x * 2.0 + state.hair_sway_x * 2.8) * p_str
+        front_dy = (state.gaze_y * 1.6 + state.hair_sway_y * 2.4) * p_str
+        front_rot = state.hair_sway_x * 1.4
+
+        hp_x, hp_y = self.l2d_cfg.get("hair_pivot", [ref.width() * 0.5, 74.0])
+        ah_x, ah_y = self.l2d_cfg.get("ahoge_pivot", [184.0, 82.0])
+
+        # ---- LAYER 1 (Z = -1.0): Back hair / twintails / nape tufts ----
+        if self.l2d_back_hair is not None:
+            p.save()
+            bh_px, bh_py = self.l2d_cfg.get("back_hair_pivot", [ref.width() * 0.5, ref.height() * 0.72])
+            bh_scale = float(self.l2d_cfg.get("back_hair_sway_scale", 1.0))
+            p.translate(bh_px + back_dx * bh_scale, bh_py + back_dy * bh_scale)
+            p.rotate(back_rot * bh_scale)
+            p.translate(-bh_px, -bh_py)
+            p.drawImage(0, 0, self.l2d_back_hair)
+            p.restore()
+
+        # ---- LAYER 2 (Z = 0.0): Clean face base & ears ----
+        p.drawImage(0, 0, self.l2d_face_skin)
+
+        # ---- LAYER 3 (Z = +0.55): Curved-surface features + live irises + moving bangs shadow ----
+        feat_surface = self._compose_live2d_face_surface(state, face_dx, face_dy, front_dx, front_dy)
+        p.drawImage(0, 0, feat_surface)
+
+        # ---- LAYER 4 & 5 (Z = +1.0 / +1.1): Front silver bangs & front-growing bouncy crown ahoge ----
+        p.save()
+        p.translate(hp_x + front_dx, hp_y + front_dy)
+        p.rotate(front_rot)
+        p.translate(-hp_x, -hp_y)
+
+        p.drawImage(0, 0, self.l2d_front_hair)
+
+        # Optional outer eyelash flicks drawn cleanly OVER cheek hair locks (strictly when eyes are open/winking!)
+        if self.l2d_lashes_over is not None or self.l2d_lashes_over_happy is not None:
+            lid_t_l = max(state.blink, 1.0 if state.is_sleepy else 0.0)
+            if (not state.is_sleepy) and (lid_t_l < 0.24):
+                is_happy_l = (state.typing_energy > 0.45) and (self.l2d_feat_happy is not None)
+                over_img = self.l2d_lashes_over_happy if (is_happy_l and self.l2d_lashes_over_happy is not None) else (
+                    None if is_happy_l else self.l2d_lashes_over
+                )
+                if over_img is not None:
+                    p.save()
+                    if is_happy_l:
+                        o_dy = face_dy - state.typing_bounce * 3.5
+                        p.translate(face_dx - front_dx, o_dy - front_dy)
+                    else:
+                        eyes_meta_l = self.meta.get("eyes", {})
+                        eye_cy_l = float(eyes_meta_l["left"]["iris_center"][1]) if ("left" in eyes_meta_l and "iris_center" in eyes_meta_l["left"]) else 324.0
+                        eye_sy_l = 1.0 + state.eye_bounce * 0.055
+                        p.translate(face_dx - front_dx, face_dy - front_dy)
+                        p.translate(0.0, eye_cy_l)
+                        p.scale(1.0, eye_sy_l)
+                        p.translate(0.0, -eye_cy_l)
+                    p.drawImage(0, 0, over_img)
+                    p.restore()
+
+        # Optional anime brows-over-bangs layer (delicate expressive eyebrows layered cleanly over bangs!)
+        if self.l2d_brows_fg is not None:
+            lid_t = max(state.blink, 1.0 if state.is_sleepy else 0.0)
+            is_happy_b = (not state.is_sleepy) and (lid_t < 0.24) and (state.typing_energy > 0.45) and (self.l2d_feat_happy is not None)
+            if lid_t >= 0.68 and self.l2d_brows_closed is not None:
+                brow_img = self.l2d_brows_closed
+                b_dy = face_dy
+            elif is_happy_b and self.l2d_brows_happy is not None:
+                brow_img = self.l2d_brows_happy
+                b_dy = face_dy - state.typing_bounce * 3.5
+            else:
+                brow_img = self.l2d_brows_fg
+                b_dy = face_dy + (2.5 if lid_t >= 0.24 else 0.0)
+            p.save()
+            # Keep brows aligned with the curved face surface (counteract front_hair offset smoothly!)
+            p.translate(face_dx - front_dx, b_dy - front_dy)
+            p.setOpacity(0.92)
+            p.drawImage(0, 0, brow_img)
+            p.restore()
+
+        # Draw ahoge / head accessory ON TOP of front_hair so it grows naturally in front of the crown!
+        if self.l2d_ahoge is not None:
+            p.save()
+            ah_rot_s = float(self.l2d_cfg.get("ahoge_rot_scale", 1.0))
+            ah_b_s = float(self.l2d_cfg.get("ahoge_bounce_scale", 1.0))
+            p.translate(ah_x, ah_y)
+            p.rotate(state.ahoge_rot * ah_rot_s)
+            ah_sy = 1.0 + state.typing_bounce * 0.08 * ah_b_s - (0.05 * ah_b_s if state.is_sleepy else 0.0)
+            ah_sx = 1.0 - state.typing_bounce * 0.04 * ah_b_s
+            p.scale(ah_sx, ah_sy)
+            p.translate(-ah_x, -ah_y)
+            p.drawImage(0, 0, self.l2d_ahoge)
+            p.restore()
+
+        p.restore()
+
+        # Typing excitement sparkles around head (supports classic stars OR Y2K pixel hearts + cyan sparks!)
+        if state.typing_energy > 0.48:
+            sp_alpha = int(min(1.0, (state.typing_energy - 0.48) * 2.2) * 235)
+            sp_hex = self.meta.get("sparkle_hex", "#FFDC7D")
+            base_sp = QColor(sp_hex)
+            sp_c = QColor(base_sp.red(), base_sp.green(), base_sp.blue(), sp_alpha)
+            pulse = 0.75 + 0.35 * math.sin(state.time * 10.0)
+            if self.meta.get("sparkle_style") == "pixel_heart":
+                px_sz = (2.1 / hs) * (0.85 + 0.25 * math.sin(state.time * 8.0))
+                draw_pixel_heart(p, ref.width() * 0.96, ref.height() * 0.28, px_sz, sp_c)
+                cyan_c = QColor(56, 238, 255, sp_alpha)
+                draw_sparkle(p, ref.width() * 0.05, ref.height() * 0.38, (7.0 / hs) * (1.15 - pulse * 0.25), cyan_c)
+                draw_pixel_heart(p, ref.width() * 0.09, ref.height() * 0.20, px_sz * 0.72, sp_c)
+            else:
+                draw_sparkle(p, ref.width() * 0.96, ref.height() * 0.28, (8.2 / hs) * pulse, sp_c)
+                draw_sparkle(p, ref.width() * 0.06, ref.height() * 0.40, (6.0 / hs) * (1.2 - pulse * 0.3), sp_c)
+
+        p.restore()
+
+        if state.is_sleepy:
+            draw_sleepy_zzz(p, nx + 56.0, ny - 92.0, state.time, QColor("#231919"))
 
     def _compose_live_head(self, state: PetAnimState) -> QImage:
         """
@@ -826,6 +1257,10 @@ class SpriteChibiSkin(BaseSkin):
         return buf
 
     def draw_head(self, p: QPainter, state: PetAnimState) -> None:
+        if self.has_live2d:
+            self._draw_live2d_head(p, state)
+            return
+
         img = self._compose_live_head(state) if self.has_live_eyes else self.head_img
         if img is None or img.isNull():
             return
@@ -934,41 +1369,136 @@ class VectorAnimalSkin(BaseSkin):
     def desk_theme(self) -> DeskTheme:
         if self.animal_type == "orange_cat":
             return DeskTheme(
-                key_accent=QColor("#FFD9AE"),
-                key_pressed=QColor("#FF8E3C"),
+                style="tabby",
+                frame_dark=QColor("#78421B"),
+                frame_mid=QColor("#B5652A"),
+                frame_trim=QColor("#FFD49E"),
+                plate_color=QColor("#4C2912"),
+                key_base=QColor("#FFF8EE"),
+                key_accent=QColor("#FFD49E"),
+                key_special=QColor("#F38D39"),
+                key_pressed=QColor("#FF7A21"),
+                led_color=QColor("#FFA94D"),
+                knob_color=QColor("#F5C67E"),
+                knob_accent=QColor("#FF8C3A"),
+                cable_color=QColor("#EB8B38"),
+                cable_accent=QColor("#FFE5C4"),
+                pad_top=QColor("#5C4030"),
+                pad_bottom=QColor("#422D21"),
+                pad_stitch=QColor("#F5B87A"),
+                pad_motif=QColor("#FFCF96"),
+                mouse_body=QColor("#FFF9F0"),
+                mouse_trim=QColor("#F8B672"),
                 mouse_active=QColor("#FF8E3C"),
+                mouse_right_active=QColor("#FF99AA"),
                 win_title_l=QColor("#FFA552"),
                 win_title_r=QColor("#FFD294"),
             )
         if self.animal_type == "shiba":
             return DeskTheme(
-                key_accent=QColor("#F7D49C"),
+                style="shiba",
+                frame_dark=QColor("#6E4826"),
+                frame_mid=QColor("#A36E3C"),
+                frame_trim=QColor("#F8DFB4"),
+                plate_color=QColor("#472E19"),
+                key_base=QColor("#FFFBF2"),
+                key_accent=QColor("#F6D6A2"),
+                key_special=QColor("#E39649"),
                 key_pressed=QColor("#FF9E44"),
+                led_color=QColor("#FFC266"),
+                knob_color=QColor("#EED4A6"),
+                knob_accent=QColor("#D9873B"),
+                cable_color=QColor("#DE9952"),
+                cable_accent=QColor("#F7E6C8"),
+                pad_top=QColor("#574636"),
+                pad_bottom=QColor("#3E3125"),
+                pad_stitch=QColor("#EBC794"),
+                pad_motif=QColor("#F8DCAC"),
+                mouse_body=QColor("#FFFBF2"),
+                mouse_trim=QColor("#EDC284"),
                 mouse_active=QColor("#FF9E44"),
+                mouse_right_active=QColor("#FF9CB2"),
                 win_title_l=QColor("#F5B66E"),
                 win_title_r=QColor("#FBD69D"),
             )
         if self.animal_type == "chick":
             return DeskTheme(
-                key_accent=QColor("#FFF099"),
-                key_pressed=QColor("#FFBC3B"),
+                style="chick",
+                frame_dark=QColor("#8C6A1F"),
+                frame_mid=QColor("#CC9E33"),
+                frame_trim=QColor("#FFF4B8"),
+                plate_color=QColor("#5C4616"),
+                key_base=QColor("#FFFDF2"),
+                key_accent=QColor("#FFED99"),
+                key_special=QColor("#FFAE33"),
+                key_pressed=QColor("#FF9F1C"),
+                led_color=QColor("#FFE169"),
+                knob_color=QColor("#FFE994"),
+                knob_accent=QColor("#FF9F1C"),
+                cable_color=QColor("#F2C446"),
+                cable_accent=QColor("#FFF7CC"),
+                pad_top=QColor("#585038"),
+                pad_bottom=QColor("#3F3928"),
+                pad_stitch=QColor("#F7DC7C"),
+                pad_motif=QColor("#FFE885"),
+                mouse_body=QColor("#FFFDF2"),
+                mouse_trim=QColor("#FFE278"),
                 mouse_active=QColor("#FFBC3B"),
+                mouse_right_active=QColor("#FF99A8"),
                 win_title_l=QColor("#FFD65A"),
                 win_title_r=QColor("#FFEE99"),
             )
         if self.animal_type == "white_cat":
             return DeskTheme(
-                key_accent=QColor("#FFD2E2"),
-                key_pressed=QColor("#FF85B3"),
+                style="white_cat",
+                frame_dark=QColor("#6E4859"),
+                frame_mid=QColor("#A37388"),
+                frame_trim=QColor("#FFD6E4"),
+                plate_color=QColor("#472E3A"),
+                key_base=QColor("#FFFBFD"),
+                key_accent=QColor("#FFD5E4"),
+                key_special=QColor("#F26C95"),
+                key_pressed=QColor("#FF78A8"),
+                led_color=QColor("#FFA6C9"),
+                knob_color=QColor("#F4C64E"),  # Golden collar bell knob!
+                knob_accent=QColor("#FFE89E"),
+                cable_color=QColor("#F292B3"),
+                cable_accent=QColor("#F7D47A"),
+                pad_top=QColor("#54434E"),
+                pad_bottom=QColor("#3C2E38"),
+                pad_stitch=QColor("#F5B5CC"),
+                pad_motif=QColor("#FFCCE0"),
+                mouse_body=QColor("#FFFFFF"),
+                mouse_trim=QColor("#FFC2D8"),
                 mouse_active=QColor("#FF85B3"),
+                mouse_right_active=QColor("#FFAE70"),
                 win_title_l=QColor("#FF9EC2"),
                 win_title_r=QColor("#FFC8DC"),
             )
         if self.animal_type == "capybara":
             return DeskTheme(
-                key_accent=QColor("#D9F0B8"),
-                key_pressed=QColor("#FF9933"),
+                style="capybara",
+                frame_dark=QColor("#5C3D24"),   # Warm walnut wood desk case!
+                frame_mid=QColor("#8C623E"),
+                frame_trim=QColor("#D8EAB2"),
+                plate_color=QColor("#3B2818"),
+                key_base=QColor("#FBF8EE"),
+                key_accent=QColor("#CCE6A6"),   # Matcha sage modifiers!
+                key_special=QColor("#FF9630"),  # Tangerine hero keys!
+                key_pressed=QColor("#FF8C24"),
+                led_color=QColor("#B6E378"),
+                knob_color=QColor("#C89B6E"),
+                knob_accent=QColor("#FF9630"),
+                cable_color=QColor("#82B366"),
+                cable_accent=QColor("#E3CFA8"),
+                pad_top=QColor("#4F4739"),
+                pad_bottom=QColor("#383227"),
+                pad_stitch=QColor("#B7D48C"),
+                pad_motif=QColor("#FFA84D"),
+                mouse_body=QColor("#FAF5E8"),
+                mouse_trim=QColor("#BDD996"),
                 mouse_active=QColor("#FF9933"),
+                mouse_right_active=QColor("#8DC96B"),
                 win_title_l=QColor("#9BD47A"),
                 win_title_r=QColor("#C8E8A7"),
             )
@@ -1539,9 +2069,28 @@ class ParrotSkin(BaseSkin):
 
     def desk_theme(self) -> DeskTheme:
         return DeskTheme(
-            key_accent=QColor("#BDD9FA"),
+            style="parrot",
+            frame_dark=QColor("#4B607D"),    # Soft dove-blue-gray retro case matching parrotlet body!
+            frame_mid=QColor("#7892B5"),
+            frame_trim=QColor("#F9C6D3"),    # Rosy pink beak/claw accent trim!
+            plate_color=QColor("#2F3D52"),
+            key_base=QColor("#FCFDFE"),
+            key_accent=QColor("#BDD9FA"),    # Cornflower-blue feather modifiers!
+            key_special=QColor("#F6AEBF"),   # Soft pink beak/claw hero keys!
             key_pressed=QColor("#5AA3F5"),
+            led_color=QColor("#78BCFF"),
+            knob_color=QColor("#F7C8D4"),
+            knob_accent=QColor("#6DA9F2"),
+            cable_color=QColor("#7AB3F5"),
+            cable_accent=QColor("#F7C8D4"),
+            pad_top=QColor("#4A5C75"),
+            pad_bottom=QColor("#364559"),
+            pad_stitch=QColor("#F7C2D0"),
+            pad_motif=QColor("#9CC8FA"),
+            mouse_body=QColor("#FCFDFE"),
+            mouse_trim=QColor("#B6D5FA"),
             mouse_active=QColor("#5AA3F5"),
+            mouse_right_active=QColor("#F59CB4"),
             win_title_l=QColor("#74AEF2"),
             win_title_r=QColor("#AECFF9"),
         )
@@ -1878,13 +2427,30 @@ class CustomImageSkin(BaseSkin):
         )
 
 
-def _theme_from_dict(raw: Optional[dict]) -> DeskTheme:
+def _theme_from_dict(raw: Optional[dict], skin_dir: Optional[Path] = None) -> DeskTheme:
     if not raw:
         return DeskTheme()
-    kwargs = {}
-    for key in ("key_accent", "key_pressed", "mouse_active", "win_title_l", "win_title_r"):
+    kwargs: dict = {}
+    for str_key in ("style", "win_style", "desk_buddy"):
+        if str_key in raw and isinstance(raw[str_key], str):
+            kwargs[str_key] = raw[str_key]
+    color_keys = (
+        "frame_dark", "frame_mid", "frame_trim", "plate_color", "outline",
+        "key_base", "key_accent", "key_special", "key_space", "key_pressed", "key_shadow",
+        "led_color", "led_color_2", "knob_color", "knob_accent", "cable_color", "cable_accent",
+        "pad_top", "pad_bottom", "pad_stitch", "pad_motif",
+        "mouse_body", "mouse_trim", "mouse_active", "mouse_right_active",
+        "win_title_l", "win_title_r",
+    )
+    for key in color_keys:
         if key in raw:
             kwargs[key] = QColor(raw[key])
+    if skin_dir is not None and isinstance(raw.get("spacebar_art"), str):
+        art_path = skin_dir / raw["spacebar_art"]
+        if art_path.exists():
+            im = QImage(str(art_path))
+            if not im.isNull():
+                kwargs["spacebar_art"] = im.convertToFormat(QImage.Format_ARGB32_Premultiplied)
     return DeskTheme(**kwargs)
 
 
@@ -1924,7 +2490,7 @@ def load_all_skins(include_packs: bool = True) -> Dict[str, BaseSkin]:
                 skin_id=sid,
                 display_name=str(meta.get("display_name", sid)),
                 skin_dir=sdir,
-                theme=_theme_from_dict(meta.get("theme")),
+                theme=_theme_from_dict(meta.get("theme"), skin_dir=sdir),
                 arm_style=arm_style,
                 category=str(meta.get("category", "anime")),
             )

@@ -4,6 +4,8 @@ import ctypes
 import math
 import random
 import shutil
+import subprocess
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -31,9 +33,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import CUSTOM_SKINS_DIR, DailyStats, PetSettings
+from config import APP_DIR, CUSTOM_SKINS_DIR, IS_FROZEN, DailyStats, PetSettings
 from desk_renderer import DeskRenderer
-from input_monitor import GlobalInputMonitor
+from input_monitor import GlobalInputMonitor, is_running_as_admin
 from settings_dialog import SettingsDialog
 from skins import BaseSkin, PetAnimState, load_all_skins
 
@@ -65,6 +67,29 @@ def _set_win_click_through(hwnd: int, enable: bool) -> None:
 def _exp_lerp(current: float, target: float, speed: float, dt: float) -> float:
     alpha = 1.0 - math.exp(-speed * dt)
     return current + (target - current) * alpha
+
+
+def _step_spring(
+    pos: float,
+    vel: float,
+    target: float,
+    stiffness: float,
+    damping: float,
+    dt: float,
+    limit: float,
+) -> tuple[float, float]:
+    """Stable semi-implicit 2nd-order damped spring oscillator for Live2D hair/ahoge/cloth physics."""
+    sub_dt = min(dt, 0.025)
+    acc = -stiffness * (pos - target) - damping * vel
+    vel = vel + acc * sub_dt
+    pos = pos + vel * sub_dt
+    if pos > limit:
+        pos = limit
+        vel *= -0.25
+    elif pos < -limit:
+        pos = -limit
+        vel *= -0.25
+    return pos, vel
 
 
 class DesktopPetWindow(QWidget):
@@ -108,6 +133,7 @@ class DesktopPetWindow(QWidget):
 
         # Keyboard & mouse visual state
         self._key_glow: Dict[str, float] = {}
+        self._ripple_glow: Dict[str, float] = {}
         self._held_keys: set[str] = set()
         self._recent_keys: deque[str] = deque(maxlen=8)
         self._active_key_label: str = "READY"
@@ -117,9 +143,20 @@ class DesktopPetWindow(QWidget):
         self._left_mouse_down = False
         self._right_mouse_down = False
         self._scroll_glow = 0.0
+        self._knob_angle = -35.0
+        self._knob_target_angle = -35.0
         self._mouse_u = 0.5
         self._mouse_v = 0.5
         self._mouse_grip_pt = self.desk.pad_point(0.5, 0.5)
+        self._raw_dx_accum = 0.0
+        self._raw_dy_accum = 0.0
+        self._last_raw_mouse_t = -10.0
+        self._last_cursor_move_t = -10.0
+        self._locked_raw_dist = 0.0
+        self._cursor_locked_mode = False
+        self._raw_gaze_x = 0.0
+        self._raw_gaze_y = 0.0
+        self.is_admin = is_running_as_admin()
 
         # Hand target positions (smooth spring interpolation) — home row right in front of shoulders!
         self._left_rest = self.desk.kb_point(0.70, 0.38)
@@ -134,6 +171,18 @@ class DesktopPetWindow(QWidget):
         self._next_blink_t = time.perf_counter() + random.uniform(2.2, 4.5)
         self._blink_phase = -1.0  # <0 means idle, 0..1 means blinking
 
+        # Live2D 2nd-order spring physics state (hair, ahoge, cape, eye-open bounce)
+        self._prev_head_dx = 0.0
+        self._prev_head_dy = 0.0
+        self._prev_head_rot = 0.0
+        self._prev_blink = 0.0
+        self._hair_vx = 0.0
+        self._hair_vy = 0.0
+        self._back_hair_v = 0.0
+        self._ahoge_v = 0.0
+        self._cape_v = 0.0
+        self._eye_bounce_v = 0.0
+
         # Stats auto-save timer counter
         self._stats_dirty = False
         self._last_stats_save = time.perf_counter()
@@ -142,12 +191,13 @@ class DesktopPetWindow(QWidget):
         self._apply_scale(self.settings.scale, recenter=False)
         self._restore_or_place_window()
 
-        # Start global keyboard/mouse monitor
+        # Start global keyboard/mouse/gamepad monitor (Raw Input + XInput)
         self.monitor = GlobalInputMonitor(self)
         self.monitor.key_pressed.connect(self._on_global_key_press)
         self.monitor.key_released.connect(self._on_global_key_release)
         self.monitor.mouse_button.connect(self._on_global_mouse_button)
         self.monitor.mouse_scrolled.connect(self._on_global_mouse_scroll)
+        self.monitor.raw_mouse_delta.connect(self._on_raw_mouse_delta)
         self.monitor.start()
 
         # Setup System Tray icon
@@ -336,6 +386,8 @@ class DesktopPetWindow(QWidget):
         is_new_press = resolved_code not in self._held_keys
         self._held_keys.add(resolved_code)
         self._key_glow[resolved_code] = 1.0
+        for nb_code in self.desk.layout.neighbors.get(resolved_code, ()):
+            self._ripple_glow[nb_code] = max(self._ripple_glow.get(nb_code, 0.0), 0.72)
         self._active_key_label = label
         self._key_bounce = 1.0
 
@@ -346,6 +398,10 @@ class DesktopPetWindow(QWidget):
             self._recent_keys.append(label)
             self._typing_timestamps.append(now)
             self.state.typing_bounce = 1.0
+            # Lively Live2D spring impulses on keypress (ahoge hops + hair bobs!)
+            self._ahoge_v += random.choice((-1.0, 1.0)) * 95.0
+            self._hair_vy += 2.6
+            self._cape_v += random.choice((-1.0, 1.0)) * 0.55
 
         # Move corresponding paw onto the exact key location
         pt, hand = self.desk.key_target_pos(key_code)
@@ -394,12 +450,49 @@ class DesktopPetWindow(QWidget):
                 self.state.right_hand_press = 0.85
             self._right_mouse_down = is_down
 
-    def _on_global_mouse_scroll(self, _dy: int) -> None:
+    def _on_global_mouse_scroll(self, dy: int) -> None:
         now = time.perf_counter()
         self._last_activity_t = now
         self._last_mouse_move_t = now
         self.state.right_on_mouse = True
         self._scroll_glow = 1.0
+        self._knob_target_angle += (1 if dy > 0 else -1) * 28.0
+
+    def _on_raw_mouse_delta(self, dx: int, dy: int) -> None:
+        now = time.perf_counter()
+        self._raw_dx_accum += float(dx)
+        self._raw_dy_accum += float(dy)
+        self._last_raw_mouse_t = now
+        self._last_activity_t = now
+        self._last_mouse_move_t = now
+        if (now - self._last_right_key_t) > 0.25:
+            self.state.right_on_mouse = True
+
+    def relaunch_as_admin(self) -> bool:
+        """Relaunch with Windows UAC elevation so Administrator-level PC games are detected."""
+        if sys.platform != "win32" or self.is_admin:
+            return False
+        self.stats.save()
+        self.settings.save()
+        try:
+            if IS_FROZEN:
+                exe = str(Path(sys.executable).resolve())
+                params = ""
+            else:
+                py_exe = Path(sys.executable).resolve()
+                pyw = py_exe.with_name("pythonw.exe")
+                exe = str(pyw if pyw.exists() else py_exe)
+                main_py = (APP_DIR / "main.py").resolve()
+                params = f'"{main_py}"'
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", exe, params, str(APP_DIR), 1
+            )
+            if int(ret) > 32:
+                self.quit_app()
+                return True
+        except Exception:
+            pass
+        return False
 
     # ------------------------------------------------------------------
     # 60 FPS Animation Loop
@@ -411,32 +504,80 @@ class DesktopPetWindow(QWidget):
         self.state.time += dt
         self.state.breath = math.sin(self.state.time * 2.4)
 
-        # ---- 1. Poll Global Cursor for Head/Eye Tracking & Mousepad Movement ----
+        # ---- 1. Poll Global Cursor + Raw Mouse Delta (Jitter-Free Desktop + 3D Cursor-Lock!) ----
         cursor = QCursor.pos()
-        if (cursor - self._last_cursor_global).manhattanLength() > 2:
-            self._last_cursor_global = cursor
-            self._last_activity_t = now
-            self._last_mouse_move_t = now
-            if (now - self._last_right_key_t) > 0.25:
-                self.state.right_on_mouse = True
+        cursor_delta = (cursor - self._last_cursor_global).manhattanLength()
+        cursor_moved = cursor_delta > 0  # Any 1px+ OS cursor motion = normal unlocked desktop!
+        rdx, rdy = self._raw_dx_accum, self._raw_dy_accum
+        self._raw_dx_accum = 0.0
+        self._raw_dy_accum = 0.0
 
-        # Map cursor to active monitor normalized [0..1, 0..1] for mousepad
         scr = QApplication.screenAt(cursor) or QApplication.primaryScreen()
+        at_screen_edge = False
         if scr is not None:
             sgeo = scr.geometry()
-            self._mouse_u = max(0.0, min(1.0, (cursor.x() - sgeo.x()) / max(1, sgeo.width())))
-            self._mouse_v = max(0.0, min(1.0, (cursor.y() - sgeo.y()) / max(1, sgeo.height())))
+            at_screen_edge = (
+                cursor.x() <= sgeo.left() + 4
+                or cursor.x() >= sgeo.right() - 4
+                or cursor.y() <= sgeo.top() + 4
+                or cursor.y() >= sgeo.bottom() - 4
+            )
+            abs_u = max(0.0, min(1.0, (cursor.x() - sgeo.x()) / max(1, sgeo.width())))
+            abs_v = max(0.0, min(1.0, (cursor.y() - sgeo.y()) / max(1, sgeo.height())))
+        else:
+            abs_u, abs_v = self._mouse_u, self._mouse_v
+
+        if cursor_moved:
+            self._last_cursor_global = cursor
+            self._last_cursor_move_t = now
+            self._last_activity_t = now
+            self._last_mouse_move_t = now
+            self._locked_raw_dist = 0.0
+            self._cursor_locked_mode = False
+            if (now - self._last_right_key_t) > 0.25:
+                self.state.right_on_mouse = True
+            self._mouse_u = _exp_lerp(self._mouse_u, abs_u, 36.0, dt)
+            self._mouse_v = _exp_lerp(self._mouse_v, abs_v, 36.0, dt)
+        elif (abs(rdx) > 0.5 or abs(rdy) > 0.5) and (not at_screen_edge):
+            # Only treat as a 3D cursor-locked game if cursor stayed 0px frozen for >=80ms
+            # AND substantial raw hardware mouse delta accumulated (never triggers on normal desktop!)
+            self._locked_raw_dist += abs(rdx) + abs(rdy)
+            if self._cursor_locked_mode or ((now - self._last_cursor_move_t) >= 0.08 and self._locked_raw_dist >= 32.0):
+                self._cursor_locked_mode = True
+                # Continue smoothly from current (u, v) — NEVER snap/jump to (0.5, 0.5)!
+                self._mouse_u = max(0.06, min(0.94, self._mouse_u + rdx / 420.0))
+                self._mouse_v = max(0.06, min(0.94, self._mouse_v + rdy / 420.0))
+                self._raw_gaze_x = max(-1.0, min(1.0, self._raw_gaze_x + rdx / 180.0))
+                self._raw_gaze_y = max(-1.0, min(1.0, self._raw_gaze_y + rdy / 160.0))
+        elif self._cursor_locked_mode:
+            # Gently re-center paw on mousepad & gaze while mouse rests in locked 3D game
+            self._mouse_u = _exp_lerp(self._mouse_u, 0.5, 2.2, dt)
+            self._mouse_v = _exp_lerp(self._mouse_v, 0.5, 2.2, dt)
+            self._raw_gaze_x = _exp_lerp(self._raw_gaze_x, 0.0, 3.2, dt)
+            self._raw_gaze_y = _exp_lerp(self._raw_gaze_y, 0.0, 3.2, dt)
+            if (now - self._last_raw_mouse_t) > 1.8:
+                self._cursor_locked_mode = False
+                self._locked_raw_dist = 0.0
+        else:
+            # Idle unlocked desktop: smoothly settle to exact cursor position
+            self._locked_raw_dist = max(0.0, self._locked_raw_dist - dt * 120.0)
+            self._mouse_u = _exp_lerp(self._mouse_u, abs_u, 28.0, dt)
+            self._mouse_v = _exp_lerp(self._mouse_v, abs_v, 28.0, dt)
 
         # Head & Eye Tracking Vector relative to the character's head center on screen
         if self.settings.head_tracking:
-            hc_local = self.current_skin.head_center()
-            scale = self.settings.scale
-            hc_global = self.mapToGlobal(QPoint(int(hc_local.x() * scale), int(hc_local.y() * scale)))
-            dx = cursor.x() - hc_global.x()
-            dy = cursor.y() - hc_global.y()
-            # Smooth nonlinear response: responsive near the pet, softly saturates across full screen
-            target_gx = math.tanh(dx / 260.0)
-            target_gy = math.tanh(dy / 220.0)
+            if self._cursor_locked_mode:
+                target_gx = self._raw_gaze_x
+                target_gy = self._raw_gaze_y
+            else:
+                hc_local = self.current_skin.head_center()
+                scale = self.settings.scale
+                hc_global = self.mapToGlobal(QPoint(int(hc_local.x() * scale), int(hc_local.y() * scale)))
+                dx = cursor.x() - hc_global.x()
+                dy = cursor.y() - hc_global.y()
+                # Smooth nonlinear response: responsive near the pet, softly saturates across full screen
+                target_gx = math.tanh(dx / 260.0)
+                target_gy = math.tanh(dy / 220.0)
         else:
             target_gx, target_gy = 0.0, 0.0
 
@@ -480,7 +621,62 @@ class DesktopPetWindow(QWidget):
         elif now >= self._next_blink_t:
             self._blink_phase = 0.0
 
+        # ---- 3.5 Live2D 2nd-Order Spring Physics (Hair Pendulum, Ahoge, Cape, Eye Bounce) ----
+        h_vx = (self.state.head_dx - self._prev_head_dx) / dt
+        h_vy = (self.state.head_dy - self._prev_head_dy) / dt
+        h_vr = (self.state.head_rot - self._prev_head_rot) / dt
+        self._prev_head_dx = self.state.head_dx
+        self._prev_head_dy = self.state.head_dy
+        self._prev_head_rot = self.state.head_rot
+
+        # Eye-open micro-bounce impulse right as eyelid lifts back open
+        if self._prev_blink >= 0.35 and self.state.blink < 0.35:
+            self._eye_bounce_v += 11.5
+        self._prev_blink = self.state.blink
+
+        t = self.state.time
+        # Front bangs pendulum inertia (lags smoothly behind head turn & bobs on typing)
+        self._hair_vx += (-h_vx * 0.048 - h_vr * 0.036) * dt * 22.0
+        self._hair_vy += (-h_vy * 0.045) * dt * 20.0
+        self.state.hair_sway_x, self._hair_vx = _step_spring(
+            self.state.hair_sway_x, self._hair_vx, math.sin(t * 1.75) * 0.08, 56.0, 6.0, dt, 1.45
+        )
+        self.state.hair_sway_y, self._hair_vy = _step_spring(
+            self.state.hair_sway_y, self._hair_vy, self.state.breath * 0.12 - self.state.typing_bounce * 0.48, 62.0, 6.4, dt, 1.35
+        )
+
+        # Slower back-hair counter-sway
+        self._back_hair_v += (-h_vx * 0.055 - h_vr * 0.042) * dt * 20.0
+        self.state.back_hair_sway, self._back_hair_v = _step_spring(
+            self.state.back_hair_sway, self._back_hair_v, math.sin(t * 1.45 + 0.65) * 0.12, 34.0, 4.6, dt, 1.45
+        )
+
+        # Bouncy crown ahoge spring (flops on turns, hops on typing, droops gently when sleepy!)
+        ahoge_target = 10.0 if self.state.is_sleepy else (math.sin(t * 2.35) * 2.2 - self.state.head_rot * 0.42)
+        self._ahoge_v += (-h_vr * 0.65 - h_vx * 0.55) * dt * 20.0
+        self.state.ahoge_rot, self._ahoge_v = _step_spring(
+            self.state.ahoge_rot, self._ahoge_v, ahoge_target, 68.0, 4.4, dt, 15.0
+        )
+
+        # Flowing heroic cape breeze & lean inertia
+        cape_target = (
+            math.sin(t * 1.85) * 0.42
+            + math.sin(t * 3.05) * 0.16
+            + self.state.typing_energy * math.sin(t * 6.4) * 0.28
+        )
+        self._cape_v += (-h_vx * 0.048) * dt * 18.0
+        self.state.cape_sway, self._cape_v = _step_spring(
+            self.state.cape_sway, self._cape_v, cape_target, 20.0, 3.2, dt, 1.45
+        )
+
+        # Glossy eye-open bounce
+        self.state.eye_bounce, self._eye_bounce_v = _step_spring(
+            self.state.eye_bounce, self._eye_bounce_v, 0.0, 175.0, 11.5, dt, 1.0
+        )
+
         # ---- 4. Key Glow Decay & Hand Interpolation ----
+        if self._held_keys and (now - self._last_key_t) > 6.0:
+            self._held_keys.clear()
         to_delete = []
         for k, val in self._key_glow.items():
             if k in self._held_keys:
@@ -493,6 +689,18 @@ class DesktopPetWindow(QWidget):
                     self._key_glow[k] = nv
         for k in to_delete:
             del self._key_glow[k]
+
+        # Smooth decay of neighbor key light ripple + rotary knob spin
+        rip_del = []
+        for k, val in self._ripple_glow.items():
+            nv = val - dt * 3.6
+            if nv <= 0.01:
+                rip_del.append(k)
+            else:
+                self._ripple_glow[k] = nv
+        for k in rip_del:
+            del self._ripple_glow[k]
+        self._knob_angle = _exp_lerp(self._knob_angle, self._knob_target_angle, 16.0, dt)
 
         # Return right hand back to mouse if idle from right-side keys for >1.1s
         if not self.state.right_on_mouse and (now - self._last_right_key_t) > 1.1:
@@ -552,7 +760,24 @@ class DesktopPetWindow(QWidget):
             self._right_mouse_down,
             self._scroll_glow,
         )
-        self.desk.draw_keyboard(p, theme, self._key_glow)
+        self.desk.draw_keyboard(
+            p,
+            theme,
+            self._key_glow,
+            ripple_glow=self._ripple_glow,
+            anim_time=self.state.time,
+            typing_energy=self.state.typing_energy,
+            knob_angle=self._knob_angle,
+        )
+        self.desk.draw_desk_buddy(
+            p,
+            theme,
+            anim_time=self.state.time,
+            breath=self.state.breath,
+            typing_energy=self.state.typing_energy,
+            typing_bounce=self.state.typing_bounce,
+            is_sleepy=self.state.is_sleepy,
+        )
 
         # 3. Dynamic arms / hands ON TOP of keyboard & mouse (roots tucked inside shoulders!)
         self.current_skin.draw_arms(p, self.state)
@@ -578,6 +803,8 @@ class DesktopPetWindow(QWidget):
                 right_down=self._right_mouse_down,
                 key_bounce=self._key_bounce,
                 gear_hovered=(self._hover_btn == "gear_status"),
+                anim_time=self.state.time,
+                typing_energy=self.state.typing_energy,
             )
 
         # 7. Minimalist floating single ⚙ icon button on hover
@@ -825,6 +1052,16 @@ class DesktopPetWindow(QWidget):
         ct_act.triggered.connect(lambda checked: self.set_click_through(checked))
         menu.addAction(ct_act)
 
+        if sys.platform == "win32":
+            if self.is_admin:
+                admin_act = QAction("✓ 已啟用管理員遊戲相容模式", menu)
+                admin_act.setEnabled(False)
+                menu.addAction(admin_act)
+            else:
+                admin_act = QAction("🛡 以系統管理員身分重啟（相容高權限遊戲）", menu)
+                admin_act.triggered.connect(self.relaunch_as_admin)
+                menu.addAction(admin_act)
+
         menu.addSeparator()
 
         # Stats info + reset
@@ -841,6 +1078,10 @@ class DesktopPetWindow(QWidget):
         toggle_vis = QAction("隱藏桌寵" if self.isVisible() else "顯示桌寵", menu)
         toggle_vis.triggered.connect(self._toggle_visibility)
         menu.addAction(toggle_vis)
+
+        restart_act = QAction("↻ 重新啟動桌寵", menu)
+        restart_act.triggered.connect(self.restart_app)
+        menu.addAction(restart_act)
 
         quit_act = QAction("結束桌寵", menu)
         quit_act.triggered.connect(self.quit_app)
@@ -894,7 +1135,8 @@ class DesktopPetWindow(QWidget):
     def _update_tray_icon(self) -> None:
         if self._tray is not None:
             self._tray.setIcon(self._render_tray_icon())
-            self._tray.setToolTip(f"桌面小夥伴 - {self.current_skin.display_name}")
+            suffix = " [管理員遊戲模式]" if self.is_admin else ""
+            self._tray.setToolTip(f"桌面小夥伴 - {self.current_skin.display_name}{suffix}")
 
     def _rebuild_tray_menu(self) -> None:
         if self._tray is not None:
@@ -904,7 +1146,8 @@ class DesktopPetWindow(QWidget):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         self._tray = QSystemTrayIcon(self._render_tray_icon(), self)
-        self._tray.setToolTip(f"桌面小夥伴 - {self.current_skin.display_name}")
+        suffix = " [管理員遊戲模式]" if self.is_admin else ""
+        self._tray.setToolTip(f"桌面小夥伴 - {self.current_skin.display_name}{suffix}")
         self._tray.setContextMenu(self._build_menu())
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
@@ -916,6 +1159,37 @@ class DesktopPetWindow(QWidget):
             if self.settings.click_through:
                 self.set_click_through(False)
             self.raise_()
+
+    def restart_app(self) -> None:
+        """Cleanly restart the desktop pet in-place (reloads skins/code; preserves Admin mode if elevated)."""
+        self.stats.save()
+        self.settings.save()
+        self.monitor.stop()
+        try:
+            if IS_FROZEN:
+                cmd = [str(Path(sys.executable).resolve())]
+            else:
+                py_exe = Path(sys.executable).resolve()
+                pyw = py_exe.with_name("pythonw.exe")
+                exe = str(pyw if pyw.exists() else py_exe)
+                main_py = str((APP_DIR / "main.py").resolve())
+                cmd = [exe, main_py]
+
+            creationflags = 0
+            if sys.platform == "win32":
+                creationflags = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                )
+            subprocess.Popen(
+                cmd,
+                cwd=str(APP_DIR),
+                creationflags=creationflags,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+        self.quit_app()
 
     def quit_app(self) -> None:
         self.stats.save()
